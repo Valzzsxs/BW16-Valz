@@ -2,6 +2,11 @@ name: Build BW16 Scanner BIN
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'BW16_Scanner/**'
+      - '.github/workflows/build-bw16-scanner.yml'
 
 permissions:
   contents: read
@@ -9,7 +14,7 @@ permissions:
 jobs:
   build:
     runs-on: windows-2022
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       ARDUINO_DIRECTORIES_DATA: ${{ runner.temp }}\arduino-data
       BOARD_INDEX: https://raw.githubusercontent.com/Ameba-AIoT/ameba-arduino-d/master/Arduino_package/package_realtek.com_amebad_index.json
@@ -17,23 +22,51 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Siapkan sketch dengan nama folder yang valid
+        shell: pwsh
+        run: |
+          $src = 'BW16_Scanner'
+          $dst = Join-Path $env:RUNNER_TEMP 'sketch\BW16_Deauther'
+          New-Item -ItemType Directory -Path $dst -Force | Out-Null
+          Copy-Item -Path (Join-Path $src '*') -Destination $dst -Recurse -Force
+
+          if (!(Test-Path (Join-Path $dst 'BW16_Deauther.ino'))) {
+            throw 'BW16_Deauther.ino tidak ditemukan di BW16_Scanner/.'
+          }
+
+          "SKETCH_PATH=$dst" | Out-File -FilePath $env:GITHUB_ENV -Append
+
       - uses: arduino/setup-arduino-cli@v2
         with:
           version: 1.3.1
 
-      - name: Install Realtek AmebaD core
+      - name: Install core Realtek AmebaD dan library U8g2
+        shell: pwsh
         run: |
           arduino-cli core update-index --additional-urls "$env:BOARD_INDEX"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          arduino-cli core install realtek:AmebaD@3.1.7 --additional-urls "$env:BOARD_INDEX"
 
-      - name: Compile BW16 Scanner and collect application image
+          arduino-cli core install realtek:AmebaD@3.1.7 --additional-urls "$env:BOARD_INDEX"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          arduino-cli lib install "U8g2"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Compile firmware
+        shell: pwsh
         run: |
           $build = Join-Path $env:RUNNER_TEMP 'bw16-build'
           $imageName = 'km0_km4_image2.bin'
-          $toolImage = Join-Path $env:ARDUINO_DIRECTORIES_DATA "packages/realtek/tools/ameba_d_tools/1.1.3/$imageName"
+          $toolDir = Join-Path $env:ARDUINO_DIRECTORIES_DATA 'packages/realtek/tools/ameba_d_tools/1.1.3'
+          $toolImage = Join-Path $toolDir $imageName
+
           if (Test-Path $toolImage) { Remove-Item -LiteralPath $toolImage }
-          arduino-cli compile --fqbn realtek:AmebaD:Ai-Thinker_BW16 --build-path "$build" BW16_Scanner
+
+          arduino-cli compile --fqbn realtek:AmebaD:Ai-Thinker_BW16 `
+            --additional-urls "$env:BOARD_INDEX" `
+            --warnings none `
+            --build-path "$build" `
+            "$env:SKETCH_PATH"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $image = Join-Path $build $imageName
@@ -41,12 +74,55 @@ jobs:
           if (!(Test-Path $image) -or (Get-Item $image).Length -eq 0) {
             throw "Core Realtek tidak menghasilkan $imageName."
           }
-          New-Item -ItemType Directory -Path firmware-output | Out-Null
-          Copy-Item -LiteralPath $image -Destination firmware-output
+
+          "IMAGE_PATH=$image" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "TOOL_DIR=$toolDir"   | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Gabung bootloader + aplikasi jadi satu image 2 MB
+        shell: pwsh
+        run: |
+          $total  = 0x200000
+          $offKm0 = 0x000000
+          $offKm4 = 0x004000
+          $offApp = 0x006000
+
+          $km0 = Join-Path $env:TOOL_DIR 'km0_boot_all.bin'
+          $km4 = Join-Path $env:TOOL_DIR 'km4_boot_all.bin'
+          foreach ($f in @($km0, $km4, $env:IMAGE_PATH)) {
+            if (!(Test-Path $f)) { throw "Bagian tidak ditemukan: $f" }
+          }
+
+          $app = [System.IO.File]::ReadAllBytes($env:IMAGE_PATH)
+          if (($offApp + $app.Length) -gt $total) {
+            throw "Aplikasi terlalu besar: $($app.Length) byte, maksimum $($total - $offApp)."
+          }
+
+          $out = New-Object byte[] $total
+          for ($i = 0; $i -lt $total; $i++) { $out[$i] = 0xFF }
+
+          foreach ($pair in @(@($km0, $offKm0), @($km4, $offKm4), @($app, $offApp))) {
+            $bytes = [System.IO.File]::ReadAllBytes($pair[0])
+            [Array]::Copy($bytes, 0, $out, [int]$pair[1], $bytes.Length)
+            Write-Host ("0x{0:X6}  {1}  {2} byte" -f [int]$pair[1], (Split-Path $pair[0] -Leaf), $bytes.Length)
+          }
+
+          New-Item -ItemType Directory -Path firmware-output -Force | Out-Null
+          [System.IO.File]::WriteAllBytes("firmware-output\BW16-Valz-full-0x08000000.bin", $out)
+          Write-Host "Total: $((Get-Item 'firmware-output\BW16-Valz-full-0x08000000.bin').Length) byte"
+
+      - name: Sertakan juga bagian terpisah
+        shell: pwsh
+        run: |
+          Copy-Item -LiteralPath $env:IMAGE_PATH -Destination 'firmware-output\km0_km4_image2.bin'
+          foreach ($b in @('km0_boot_all.bin', 'km4_boot_all.bin')) {
+            Copy-Item -LiteralPath (Join-Path $env:TOOL_DIR $b) -Destination firmware-output
+          }
+          Get-ChildItem firmware-output | Format-Table Name, Length
 
       - name: Upload firmware BIN
         uses: actions/upload-artifact@v4
         with:
           name: BW16-Scanner-BIN
-          path: firmware-output/km0_km4_image2.bin
+          path: firmware-output/
           if-no-files-found: error
+          retention-days: 30
