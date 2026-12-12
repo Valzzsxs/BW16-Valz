@@ -16,15 +16,16 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 45
     env:
-      ARDUINO_DIRECTORIES_DATA: ${{ runner.temp }}\arduino-data
       BOARD_INDEX: https://raw.githubusercontent.com/Ameba-AIoT/ameba-arduino-d/master/Arduino_package/package_realtek.com_amebad_index.json
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Siapkan sketch dengan nama folder yang valid
+      - name: Siapkan sketch dan direktori data
         shell: pwsh
         run: |
+          "ARDUINO_DIRECTORIES_DATA=$env:RUNNER_TEMP\arduino-data" | Out-File -FilePath $env:GITHUB_ENV -Append
+
           $src = 'BW16_Scanner'
           $dst = Join-Path $env:RUNNER_TEMP 'sketch\BW16_Deauther'
           New-Item -ItemType Directory -Path $dst -Force | Out-Null
